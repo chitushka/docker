@@ -1,6 +1,15 @@
 # syntax=docker/dockerfile:1
 
 ARG ROCKY_VERSION=8
+ARG IBM_MQ_IMAGE=ibmcom/mq:9.2.0.0-r1
+
+FROM ${IBM_MQ_IMAGE} AS ibm-mq-client
+
+# Use IBM's public image as a reproducible source for the MQ C client runtime;
+# only /opt/mqm is copied into the resulting Rocky Linux image.
+RUN test -f /opt/mqm/lib64/libmqic_r.so \
+    && ln -sf libmqic_r.so /opt/mqm/lib64/libmqic.so
+
 
 FROM rockylinux:${ROCKY_VERSION} AS php-builder
 
@@ -9,6 +18,9 @@ ARG PHP_BRANCH=PHP-7.4-CVE-2026-109618-109619
 ARG PHP_COMMIT=712e60f9edfd03f0960fc4fc3c2c375f42b90aa2
 ARG OCI8_VERSION=2.2.0
 ARG SQLSRV_VERSION=5.10.1
+ARG MQSERIES_VERSION=0.15.0
+ARG MQSERIES_COMMIT=66638a0deedb06e72cf0b01fb6001e5f2543ea15
+ARG IBM_MQ_HEADERS_COMMIT=ab19f247ed2f54c8e15f4d53f256e334b48ec881
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
@@ -148,10 +160,42 @@ RUN oracle_lib_dir=/usr/lib/oracle/21/client64/lib \
     && php --modules | grep -Fx ldap \
     && test "$(php -r 'echo phpversion("oci8");')" = "${OCI8_VERSION}"
 
+COPY --from=ibm-mq-client /opt/mqm /opt/mqm
+
+# mqseries 0.15.0 is the PECL release updated for PHP 7. The IBM runtime image
+# omits SDK headers, so use the archived Apache-licensed header snapshot pinned
+# to the MQ 9.x-compatible commit. cmqbc.h is not needed because this extension
+# does not call the MQAI API.
+RUN git clone --depth 1 https://github.com/ocuil/ibmmq-monitoring-agent.git /tmp/ibmmq-headers \
+    && cd /tmp/ibmmq-headers \
+    && git fetch --depth 1 origin "${IBM_MQ_HEADERS_COMMIT}" \
+    && git checkout --detach "${IBM_MQ_HEADERS_COMMIT}" \
+    && mkdir -p /opt/mqm/inc \
+    && cp -a CHeaders/. /opt/mqm/inc/ \
+    && git clone --branch "mqseries-${MQSERIES_VERSION}" --single-branch --depth 1 \
+       https://github.com/php/pecl-networking-mqseries.git /tmp/mqseries \
+    && cd /tmp/mqseries \
+    && test "$(git rev-parse HEAD)" = "${MQSERIES_COMMIT}" \
+    && sed -i '/#include "cmqbc.h"/d' php_mqseries.h \
+    && phpize \
+    && ./configure \
+       --with-php-config=/usr/local/bin/php-config \
+       --with-mqseries=/opt/mqm \
+       --with-libdir=lib64 \
+    && make -j"$(nproc)" \
+    && make install \
+    && printf '%s\n' 'extension=mqseries.so' > /usr/local/etc/php.d/25-mqseries.ini \
+    && LD_LIBRARY_PATH=/opt/mqm/lib64 php --modules | grep -Fx mqseries \
+    && test "$(LD_LIBRARY_PATH=/opt/mqm/lib64 php -r 'echo phpversion("mqseries");')" = "${MQSERIES_VERSION}" \
+    && rm -rf /tmp/ibmmq-headers /tmp/mqseries
+
 
 FROM rockylinux:${ROCKY_VERSION}
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+ENV MQ_INSTALLATION_PATH=/opt/mqm \
+    LD_LIBRARY_PATH=/opt/mqm/lib64
 
 RUN printf '%s\n' \
        '[packages-microsoft-com-prod]' \
@@ -192,6 +236,7 @@ RUN printf '%s\n' \
     && rm -rf /var/cache/dnf \
     && mkdir -p /var/www/html
 
+COPY --from=ibm-mq-client /opt/mqm /opt/mqm
 COPY --from=php-builder /usr/local/ /usr/local/
 COPY --from=composer:2.8 /usr/bin/composer /usr/local/bin/composer
 
@@ -202,6 +247,6 @@ EXPOSE 9000
 STOPSIGNAL SIGQUIT
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
-    CMD php -r 'exit(extension_loaded("oci8") && extension_loaded("sqlsrv") && extension_loaded("pdo_sqlsrv") && extension_loaded("pgsql") && extension_loaded("pdo_pgsql") && extension_loaded("ldap") ? 0 : 1);'
+    CMD php -r 'exit(extension_loaded("oci8") && extension_loaded("sqlsrv") && extension_loaded("pdo_sqlsrv") && extension_loaded("pgsql") && extension_loaded("pdo_pgsql") && extension_loaded("ldap") && extension_loaded("mqseries") ? 0 : 1);'
 
 CMD ["php-fpm", "-F"]
