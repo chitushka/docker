@@ -1,0 +1,127 @@
+# syntax=docker/dockerfile:1.7
+ARG PHP_IMAGE=php:8.5.13-fpm-bookworm@sha256:b339335d5afbf13a15433bfb93fc3030942c7f922b512fe4dd2341854c825daa
+FROM ${PHP_IMAGE} AS runtime-base
+ARG TARGETARCH
+RUN test "$TARGETARCH" = amd64
+ENV TZ=Europe/Moscow
+# Клиентские библиотеки нужны и CLI, и процессам FPM.
+RUN set -eux; apt-get update; apt-get install -y --no-install-recommends \
+    ca-certificates curl unzip git libfcgi-bin libaio1 libzip4 libpq5 \
+    libpng16-16 libfreetype6 libjpeg62-turbo libwebp7 libavif15 \
+    libicu72 libldap-2.5-0 libxml2 libodbc2 unixodbc odbcinst libsmbclient \
+    libxslt1.1 libffi8 libfbclient2 libgmp10 liblept5 libqpid-proton11 \
+    libsasl2-modules libsasl2-2 libgssapi-krb5-2 libnsl2 libstdc++6; \
+    curl -fsSL https://packages.microsoft.com/config/debian/12/packages-microsoft-prod.deb -o /tmp/microsoft.deb; \
+    dpkg -i /tmp/microsoft.deb; apt-get update; \
+    ACCEPT_EULA=Y apt-get install -y --no-install-recommends msodbcsql18; \
+    rm -f /tmp/microsoft.deb; rm -rf /var/lib/apt/lists/*
+
+FROM runtime-base AS builder
+RUN set -eux; \
+    sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources; \
+    apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=30 update; \
+    apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=30 install -y --no-install-recommends \
+    $PHPIZE_DEPS libzip-dev libpq-dev libpng-dev libfreetype6-dev libjpeg62-turbo-dev \
+    libwebp-dev libavif-dev libicu-dev libldap2-dev libxml2-dev unixodbc-dev \
+    libsmbclient-dev libxslt1-dev libffi-dev firebird-dev libgmp-dev \
+    libleptonica-dev libqpid-proton11-dev libsasl2-dev; rm -rf /var/lib/apt/lists/*
+RUN --mount=type=bind,source=.build/php85,target=/inputs,readonly \
+    set -eux; cd /inputs; sha256sum -c SHA256SUMS; \
+    mkdir -p /opt/oracle /opt/mqm; \
+    unzip -q oracle-basic.zip -d /opt/oracle; unzip -qo oracle-sdk.zip -d /opt/oracle; \
+    mv /opt/oracle/instantclient_21_11 /opt/oracle/instantclient; \
+    tar -xzf ibm-mq.tar.gz -C /opt/mqm; \
+    printf '%s\n' /opt/oracle/instantclient /opt/mqm/lib64 > /etc/ld.so.conf.d/zz-vendor-clients.conf; ldconfig
+RUN set -eux; \
+    docker-php-source extract; \
+    sed -i '1iAC_DEFUN([PHP_ALWAYS_SHARED],[])dnl' /usr/src/php/ext/odbc/config.m4; \
+    docker-php-ext-configure gd --with-freetype --with-jpeg --with-webp --with-avif; \
+    docker-php-ext-configure ldap --with-libdir=lib/x86_64-linux-gnu; \
+    docker-php-ext-configure odbc --without-ibm-db2 --without-custom-odbc --without-iodbc --with-unixODBC=shared,/usr; \
+    docker-php-ext-configure pdo_odbc --with-pdo-odbc=unixODBC; \
+    docker-php-ext-install -j4 bcmath calendar dba exif ffi ftp gd gettext gmp intl ldap \
+      mysqli odbc pcntl pdo_firebird pdo_mysql pdo_odbc pdo_pgsql pgsql shmop soap \
+      sockets sysvmsg sysvsem sysvshm xsl zip
+ARG APCU_VERSION=5.1.28
+ARG IGBINARY_VERSION=3.2.17RC1
+ARG REDIS_VERSION=6.3.0
+ARG OCI8_VERSION=3.4.1
+ARG SMBCLIENT_VERSION=1.1.2
+RUN set -eux; pecl install apcu-${APCU_VERSION} igbinary-${IGBINARY_VERSION}; \
+    docker-php-ext-enable apcu igbinary; \
+    pecl install --configureoptions 'enable-redis-igbinary="yes"' redis-${REDIS_VERSION}; \
+    printf 'instantclient,/opt/oracle/instantclient\n' | pecl install oci8-${OCI8_VERSION}; \
+    pecl install smbclient-${SMBCLIENT_VERSION}; \
+    docker-php-ext-enable redis oci8 smbclient
+ARG XMLRPC_COMMIT=ea3c8b6a902a1b24f543aef035edb594211a05b3
+ARG SQLSRV_VERSION=5.14.0
+# Официальные исходники Microsoft содержат общую директорию shared для обоих модулей.
+RUN set -eux; mkdir -p /usr/src/xmlrpc /usr/src/msphpsql; \
+    curl -fsSL https://codeload.github.com/php/pecl-networking-xmlrpc/tar.gz/${XMLRPC_COMMIT} | tar -xz --strip-components=1 -C /usr/src/xmlrpc; \
+    cd /usr/src/xmlrpc; phpize; ./configure --with-xmlrpc; make -j4; make install; docker-php-ext-enable xmlrpc; \
+    curl -fsSL https://codeload.github.com/microsoft/msphpsql/tar.gz/v${SQLSRV_VERSION} | tar -xz --strip-components=1 -C /usr/src/msphpsql; \
+    cp -a /usr/src/msphpsql/source/shared /usr/src/msphpsql/source/sqlsrv/shared; \
+    cp -a /usr/src/msphpsql/source/shared /usr/src/msphpsql/source/pdo_sqlsrv/shared; \
+    cd /usr/src/msphpsql/source/sqlsrv; phpize; ./configure; make -j4; make install; \
+    cd /usr/src/msphpsql/source/pdo_sqlsrv; phpize; ./configure; make -j4; make install; \
+    docker-php-ext-enable sqlsrv pdo_sqlsrv
+COPY .build/php85/mqseries/ /usr/src/mqseries/
+COPY .build/php85/artemis/ /usr/src/artemis/
+COPY .build/php85/leptonica/ /usr/src/leptonica/
+RUN set -eux; apt-get update; apt-get install -y --no-install-recommends cmake python3 libssl-dev; \
+    rm -rf /var/lib/apt/lists/*; \
+    curl -fsSL https://archive.apache.org/dist/qpid/proton/0.40.0/qpid-proton-0.40.0.tar.gz -o /tmp/proton.tar.gz; \
+    printf '%s  /tmp/proton.tar.gz\n' "$(cat /usr/src/artemis/docker/proton-0.40.0.sha512)" | sha512sum -c -; \
+    mkdir /usr/src/proton; tar -xzf /tmp/proton.tar.gz --strip-components=1 -C /usr/src/proton; \
+    cmake -S /usr/src/proton -B /usr/src/proton-build -DBUILD_CPP=OFF -DBUILD_PYTHON=OFF -DBUILD_TESTING=OFF; \
+    cmake --build /usr/src/proton-build -j4; cmake --install /usr/src/proton-build; ldconfig
+RUN set -eux; cd /usr/src/mqseries; phpize; \
+    ./configure --with-mqseries=/opt/mqm --with-mqseries-lib=mqic --with-libdir=lib64; \
+    make -j4; make install; docker-php-ext-enable mqseries; \
+    cd /usr/src/artemis; phpize; ./configure --with-artemis; \
+    make -j4; make install; docker-php-ext-enable artemis; \
+    cd /usr/src/leptonica; phpize; ./configure --with-leptonica; \
+    make -j4; make install; docker-php-ext-enable leptonica
+
+FROM builder AS xdebug-builder
+ARG XDEBUG_VERSION=3.5.3
+RUN set -eux; pecl install xdebug-${XDEBUG_VERSION}; \
+    docker-php-ext-enable --ini-name zz-xdebug.ini xdebug
+
+FROM builder AS test
+ENV NO_INTERACTION=1 REPORT_EXIT_STATUS=1
+RUN set -eux; \
+    cc -std=c99 -Wall -Wextra -Werror /usr/src/artemis/tests/peer/peer.c -o /tmp/artemis-peer \
+      $(pkg-config --cflags --libs libqpid-proton-core libqpid-proton-proactor); \
+    sh /usr/src/artemis/scripts/tls-fixtures.sh /tmp/artemis-tls; \
+    export ARTEMIS_PEER_PROGRAM=/tmp/artemis-peer ARTEMIS_TLS_FIXTURES=/tmp/artemis-tls; \
+    status=0; for module in mqseries artemis leptonica xmlrpc; do \
+      cd /usr/src/$module; if ! make test TESTS=tests; then \
+        find tests -name '*.diff' -exec cat '{}' \;; status=1; fi; done; exit "$status"
+
+FROM runtime-base AS runtime
+COPY --from=xdebug-builder /usr/local/lib/php/extensions/ /usr/local/lib/php/extensions/
+COPY --from=xdebug-builder /usr/local/etc/php/conf.d/ /usr/local/etc/php/conf.d/
+COPY --from=builder /opt/oracle/instantclient/ /opt/oracle/instantclient/
+COPY --from=builder /opt/mqm/ /opt/mqm/
+COPY --from=builder /usr/local/lib/libqpid-proton*.so* /usr/local/lib/
+COPY --from=composer:2@sha256:af98f42dfff7c68ba8d53c2164fd9fde1087b7d449514baa38c418b1f6bc4bac /usr/bin/composer /usr/local/bin/composer
+COPY php85/ /usr/local/share/php85/
+RUN set -eux; \
+    sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources; \
+    apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=30 update; \
+    apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=30 install -y --no-install-recommends openssh-client; \
+    cp "$PHP_INI_DIR/php.ini-development" "$PHP_INI_DIR/php.ini"; \
+    cp /usr/local/share/php85/development.ini "$PHP_INI_DIR/conf.d/zz-development.ini"; \
+    printf '%s\n' /opt/oracle/instantclient /opt/mqm/lib64 > /etc/ld.so.conf.d/zz-vendor-clients.conf; \
+    ldconfig; \
+    apt-get purge -y --auto-remove $PHPIZE_DEPS; \
+    rm -rf /opt/oracle/instantclient/sdk /opt/mqm/inc /usr/src/php* /tmp/pear /var/lib/apt/lists/*; \
+    ssh -V; git --version; composer --no-ansi --version; \
+    php /usr/local/share/php85/check.php; php-fpm --test; \
+    odbcinst -q -d | grep -F 'ODBC Driver 18 for SQL Server'; \
+    find /usr/local/lib/php/extensions -name '*.so' -exec ldd '{}' \; > /tmp/php85-ldd; \
+    ! grep -F 'not found' /tmp/php85-ldd; rm /tmp/php85-ldd
+WORKDIR /var/www/html
+EXPOSE 9000
+CMD ["php-fpm", "--nodaemonize"]

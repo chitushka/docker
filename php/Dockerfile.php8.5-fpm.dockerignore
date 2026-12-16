@@ -1,0 +1,7 @@
+**
+!Dockerfile.php8.5-fpm
+!php85/
+!php85/**
+!.build/
+!.build/php85/
+!.build/php85/**
